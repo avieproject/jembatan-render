@@ -1,1 +1,100 @@
+name: Render Jembatan
+
+on:
+  workflow_dispatch:
+    inputs:
+      uji:
+        description: "ya = render 1 potongan saja (cepat, untuk uji). tidak = video penuh"
+        type: choice
+        options: ["ya", "tidak"]
+        default: "ya"
+      skala:
+        description: "0.5 = 540x960 (cepat), 1 = 1080x1920 (penuh)"
+        type: choice
+        options: ["0.5", "0.75", "1"]
+        default: "0.5"
+      fps:
+        description: "Frame per detik video akhir"
+        type: choice
+        options: ["24", "30"]
+        default: "24"
+
+env:
+  TOTAL_FRAME: 2025
+  UKURAN_POTONGAN: 135
+
+jobs:
+  rencana:
+    runs-on: ubuntu-latest
+    outputs:
+      matriks: ${{ steps.m.outputs.matriks }}
+    steps:
+      - id: m
+        env:
+          UJI: ${{ inputs.uji }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          total=int(os.environ["TOTAL_FRAME"]); n=int(os.environ["UKURAN_POTONGAN"])
+          inc=[]
+          for i,a in enumerate(range(0,total,n)):
+              inc.append({"i":f"{i:02d}","a":a,"b":min(a+n-1,total-1)})
+          if os.environ["UJI"]=="ya": inc=inc[:1]
+          print("matriks="+json.dumps({"include":inc}))
+          PY
+
+  render:
+    needs: rencana
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.rencana.outputs.matriks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Ekstrak proyek
+        run: unzip -q proyek.zip -d app
+      - name: Pasang dependensi
+        working-directory: app
+        run: |
+          npm ci
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Render potongan ${{ matrix.i }} (frame ${{ matrix.a }}-${{ matrix.b }})
+        working-directory: app
+        run: node render-ci.mjs ${{ matrix.a }} ${{ matrix.b }} ${{ inputs.skala }} ../bagian-${{ matrix.i }}.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bagian-${{ matrix.i }}
+          path: bagian-${{ matrix.i }}.mp4
+          retention-days: 3
+
+  gabung:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bagian-*
+          path: bagian
+          merge-multiple: true
+      - name: Gabung, grading, dan atur fps
+        env:
+          FPS: ${{ inputs.fps }}
+        run: |
+          cd bagian
+          for f in $(ls bagian-*.mp4 | sort); do echo "file '$f'" >> daftar.txt; done
+          cat daftar.txt
+          ffmpeg -y -loglevel error -f concat -safe 0 -i daftar.txt \
+            -vf "eq=contrast=1.08:saturation=1.15:gamma=0.97,fps=${FPS}" \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 ../Jembatan_${FPS}fps.mp4
+          ffprobe -v error -show_entries stream=width,height,r_frame_rate,duration -of csv=p=0 ../Jembatan_${FPS}fps.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-final
+          path: Jembatan_*fps.mp4
+          retention-days: 14
 
